@@ -1,4 +1,7 @@
-"""Concurrent, polite web crawler that publishes pages to Kafka."""
+"""Concurrent, polite web crawler that publishes pages to Kafka.
+
+Several crawlers started with the same --crawl-id work on one crawl together.
+"""
 
 import argparse
 import asyncio
@@ -6,19 +9,21 @@ import logging
 import re
 import socket
 import time
+import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from hashlib import blake2b
 from urllib.parse import urljoin
 
 import aiohttp
 import orjson
 from aiohttp.abc import AbstractResolver
 from aiokafka import AIOKafkaProducer
+from aiokafka.errors import KafkaError
 from protego import Protego
+from redis.asyncio import Redis
 from selectolax.lexbor import LexborHTMLParser
 from yarl import URL
 
@@ -51,6 +56,11 @@ class CrawlConfig:
     follow_external: bool = False
     allow_private: bool = False
     timeout: float = 15.0
+
+    @property
+    def lease(self) -> float:
+        """Longer than any page can take, including reading robots.txt with all its retries."""
+        return 10 + (MAX_ATTEMPTS + 1) * (self.timeout + self.delay)
 
 
 @dataclass
@@ -129,15 +139,15 @@ def retry_after(value: str | None, default: float) -> float:
 
 
 class Crawler:
-    def __init__(self, config: CrawlConfig, publish: Callable[[Page], Awaitable[None]]):
+    def __init__(
+        self, config: CrawlConfig, publish: Callable[[Page], Awaitable[None]], frontier: Frontier
+    ):
         self.config = config
         self.publish = publish
-        self.frontier = Frontier(config.max_pages_per_host)
+        self.frontier = frontier
         self.stats: Counter[str] = Counter()
         self._robots: dict[str, Protego | None] = {}  # None: everything is disallowed
-        self._content: set[bytes] = set()
         self._hosts: set[str] = set()
-        self._claimed = 0  # pages published or being published
 
     async def run(self) -> Counter[str]:
         cfg = self.config
@@ -156,8 +166,9 @@ class Crawler:
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
             self.session = session
-            for url in seeds:
-                await self._enqueue(url, 0)
+            if not await self._enqueue(seeds, 0):
+                log.warning("this crawl has already finished")
+                return self.stats
             progress = asyncio.create_task(self._report())
             try:
                 async with asyncio.TaskGroup() as group:
@@ -170,30 +181,37 @@ class Crawler:
     async def _report(self) -> None:
         while True:
             await asyncio.sleep(5)
-            log.info("progress: %s, %d URLs known", dict(self.stats), self.frontier.seen)
+            log.info("progress: %s, %d URLs known", dict(self.stats), await self.frontier.seen())
 
-    async def _enqueue(self, url: str, depth: int) -> None:
+    def _in_scope(self, url: str) -> bool:
         host = URL(url).host
+        return (self.config.follow_external or host in self._hosts) and (
+            self.config.allow_private or is_public_address(host)
+        )
+
+    async def _enqueue(self, urls: list[str], depth: int) -> bool:
         if depth > self.config.max_depth:
-            return
-        if not self.config.follow_external and host not in self._hosts:
-            return
-        if not self.config.allow_private and not is_public_address(host):
-            return
-        await self.frontier.add(url, depth)
+            return True
+        return await self.frontier.add((u, depth) for u in urls if self._in_scope(u))
 
     async def _worker(self) -> None:
         while task := await self.frontier.next():
             delay, retry = self.config.delay, None
             try:
                 delay, retry = await self._process(task)
-            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as error:
+            except (
+                aiohttp.ClientError,
+                KafkaError,
+                TimeoutError,
+                OSError,
+                ValueError,
+            ) as error:
                 log.debug("%s failed: %r", task.url, error)
                 self.stats["errors"] += 1
                 if task.attempt + 1 < MAX_ATTEMPTS:
                     delay = max(delay, 2.0**task.attempt)
                     retry = replace(task, attempt=task.attempt + 1)
-            await self.frontier.release(task, time.monotonic() + delay, retry)
+            await self.frontier.release(task, delay, retry)
 
     async def _read(self, response: aiohttp.ClientResponse, limit: int) -> bytes:
         body = bytearray()
@@ -248,7 +266,7 @@ class Crawler:
             if response.status in REDIRECTS:
                 self.stats["redirects"] += 1
                 if target := canonicalize(response.headers.get("Location", ""), task.url):
-                    await self._enqueue(target, task.depth)
+                    await self._enqueue([target], task.depth)
                 return delay, None
             if response.status in RETRY_STATUS and task.attempt + 1 < MAX_ATTEMPTS:
                 self.stats["retries"] += 1
@@ -266,20 +284,16 @@ class Crawler:
         return delay, None
 
     async def _handle(self, page: Page, depth: int) -> None:
-        for link in page.links:
-            await self._enqueue(link, depth + 1)
-        digest = blake2b(page.text.encode(), digest_size=16).digest()
+        await self._enqueue(page.links, depth + 1)
         if not page.index or not page.text:
             self.stats["noindex"] += 1
-        elif digest in self._content:
-            self.stats["duplicate_content"] += 1
-        elif self._claimed < self.config.max_pages:
-            self._content.add(digest)
-            self._claimed += 1
+            return
+        answer = await self.frontier.reserve(page.text, page.url)
+        if answer == "ok":
             await self.publish(page)
             self.stats["published"] += 1
-        if self._claimed >= self.config.max_pages:
-            await self.frontier.close()
+        elif answer == "duplicate":
+            self.stats["duplicate_content"] += 1
 
 
 class KafkaPublisher:
@@ -287,7 +301,6 @@ class KafkaPublisher:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.failed = 0
 
     async def __aenter__(self) -> "KafkaPublisher":
         s = self.settings
@@ -296,19 +309,14 @@ class KafkaPublisher:
             bootstrap_servers=s.kafka_bootstrap,
             enable_idempotence=True,
             compression_type="gzip",
-            linger_ms=20,
+            linger_ms=5,
             max_request_size=MAX_MESSAGE_BYTES,
         )
         await self._producer.start()
         return self
 
     async def __aexit__(self, *exc) -> None:
-        await self._producer.stop()  # flushes what is still buffered
-
-    def _delivered(self, future: asyncio.Future) -> None:
-        if not future.cancelled() and (error := future.exception()):
-            self.failed += 1
-            log.error("page was not delivered to Kafka: %r", error)
+        await self._producer.stop()
 
     async def __call__(self, page: Page) -> None:
         value = orjson.dumps(
@@ -319,25 +327,26 @@ class KafkaPublisher:
                 "fetched_at": datetime.now(UTC).isoformat(),
             }
         )
-        future = await self._producer.send(
+        # Wait for the broker's confirmation. The task counts as done only after that, so a crash
+        # at any point cannot lose a page.
+        await self._producer.send_and_wait(
             self.settings.kafka_topic,
             value,
             key=page.url.encode(),
             partition=shard_for(page.url, self.settings.num_shards),
         )
-        future.add_done_callback(self._delivered)
 
 
-async def crawl(config: CrawlConfig, settings: Settings) -> int:
+async def crawl(config: CrawlConfig, settings: Settings, crawl_id: str) -> None:
     started = time.monotonic()
-    async with KafkaPublisher(settings) as publisher:
-        stats = await Crawler(config, publisher).run()
+    log.info("crawl id: %s (use it to add crawlers, or to resume after a crash)", crawl_id)
+    async with Redis.from_url(settings.redis_url) as redis, KafkaPublisher(settings) as publisher:
+        frontier = Frontier(
+            redis, crawl_id, config.max_pages, config.max_pages_per_host, config.lease
+        )
+        stats = await Crawler(config, publisher, frontier).run()
     took = time.monotonic() - started
-    rate = stats["published"] / took
-    log.info("done in %.1fs: %s (%.0f pages/s)", took, dict(stats), rate)
-    if publisher.failed:
-        log.error("%d pages could not be delivered", publisher.failed)
-    return 1 if publisher.failed else 0
+    log.info("done in %.1fs: %s (%.0f pages/s)", took, dict(stats), stats["published"] / took)
 
 
 def main() -> None:
@@ -357,9 +366,12 @@ def main() -> None:
     parser.add_argument(
         "--allow-private", action="store_true", help="allow private network addresses"
     )
+    parser.add_argument("--crawl-id", help="join or resume the crawl with this name")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     logging.getLogger("aiokafka").setLevel(logging.WARNING)
-    raise SystemExit(asyncio.run(crawl(CrawlConfig(**vars(parser.parse_args())), Settings())))
+    options = vars(parser.parse_args())
+    crawl_id = options.pop("crawl_id") or uuid.uuid4().hex[:8]
+    asyncio.run(crawl(CrawlConfig(**options), Settings(), crawl_id))
 
 
 if __name__ == "__main__":

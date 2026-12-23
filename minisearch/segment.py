@@ -17,11 +17,14 @@ from pathlib import Path
 import numpy as np
 
 from . import varbyte
-from .text import tokenize
+from .text import stem_all, tokenize
 
 MAGIC = b"MSEG0001"
 # Keeps a phrase from matching across the end of the title and the start of the body.
 FIELD_GAP = 100
+# Title words are indexed a second time under this prefix, which no token can contain. That tells
+# searches which matches are in the title.
+TITLE = "\x01"
 
 
 @dataclass
@@ -42,23 +45,24 @@ def tokens_from_pages(pages: list[tuple[str, str, str]]) -> Tokens:
     vocab: dict[str, int] = {}
     term_ids: list[int] = []
     positions: list[np.ndarray] = []
-    lens, urls, stored = [], [], []
+    entries, lens, urls, stored = [], [], [], []
     for url, title, text in pages:
         head, body = tokenize(title), tokenize(text)
         term_ids += [vocab.setdefault(t, len(vocab)) for t in head]
         term_ids += [vocab.setdefault(t, len(vocab)) for t in body]
-        body_start = len(head) + FIELD_GAP
-        positions += [np.arange(len(head)), np.arange(body_start, body_start + len(body))]
+        term_ids += [vocab.setdefault(TITLE + t, len(vocab)) for t in head]
+        in_head, body_start = np.arange(len(head)), len(head) + FIELD_GAP
+        positions += [in_head, np.arange(body_start, body_start + len(body)), in_head]
+        entries.append(2 * len(head) + len(body))
         lens.append(len(head) + len(body))
         urls.append(url)
         stored.append(zlib.compress(json.dumps([url, title, text]).encode(), 6))
-    doc_lens = np.array(lens, dtype=np.int64)
     return Tokens(
         terms=list(vocab),
         term_ids=np.array(term_ids, dtype=np.int64),
-        doc_ids=np.repeat(np.arange(len(pages)), doc_lens),
+        doc_ids=np.repeat(np.arange(len(pages)), entries),
         positions=np.concatenate(positions) if positions else np.empty(0, np.int64),
-        doc_lens=doc_lens,
+        doc_lens=np.array(lens, dtype=np.int64),
         urls=urls,
         stored=stored,
     )
@@ -133,7 +137,8 @@ def write_segment(path: Path, tokens: Tokens) -> None:
     footer: dict = {
         "num_docs": len(tokens.urls),
         "num_postings": int(post_starts.size),
-        "num_tokens": int(t.size),
+        "num_positions": int(t.size),
+        "num_tokens": int(tokens.doc_lens.sum()),
         "sections": {},
     }
     tmp = path.with_suffix(".tmp")
@@ -166,11 +171,13 @@ class Segment:
         self._sections: dict[str, list[int]] = footer["sections"]
         self.num_docs: int = footer["num_docs"]
         self.num_postings: int = footer["num_postings"]
+        self.num_positions: int = footer["num_positions"]
         self.num_tokens: int = footer["num_tokens"]
 
         text = zlib.decompress(self._bytes("terms")).decode()
         self.terms: list[str] = text.split("\n") if text else []
         self._term_index = {t: i for i, t in enumerate(self.terms)}
+        self._variants = self._group_by_stem()
         self._df = self._array("df", np.uint32)
         self._docs = self._array("docs", np.uint8)
         self._docs_off = self._array("docs_off", np.uint64)
@@ -180,6 +187,23 @@ class Segment:
         self._pos_off = self._array("pos_off", np.uint64)
         self._stored_off = self._array("stored_off", np.uint64)
         self.doc_lens = self._array("doc_lens", np.uint32)
+
+    def _group_by_stem(self) -> dict[str, tuple[str, ...]]:
+        words = [t for t in self.terms if not t.startswith(TITLE)]
+        groups: dict[str, list[str]] = {}
+        for word, stem in zip(words, stem_all(words), strict=True):
+            groups.setdefault(stem, []).append(word)
+        # Most words are their own stem and have no variants; variants() covers those.
+        return {s: tuple(ws) for s, ws in groups.items() if ws != [s]}
+
+    def variants(self, stem: str) -> tuple[str, ...]:
+        """All words of this segment that share a stem."""
+        return self._variants.get(stem) or ((stem,) if stem in self._term_index else ())
+
+    def vocabulary(self) -> list[tuple[str, int]]:
+        """(word, document frequency) of all words."""
+        pairs = zip(self.terms, self._df.tolist(), strict=True)
+        return [(t, n) for t, n in pairs if not t.startswith(TITLE)]
 
     def _bytes(self, name: str) -> bytes:
         offset, size = self._sections[name]

@@ -15,6 +15,8 @@ from .segment import Segment, concat_tokens, tokens_from_pages, write_segment
 
 MANIFEST = "manifest.json"
 MERGE_FACTOR = 8
+# Raise this when the content of segments changes. Indexers then rebuild from Kafka by themselves.
+FORMAT = 2
 
 
 class ShardFenced(RuntimeError):
@@ -31,10 +33,12 @@ def shard_dir(index_dir: Path, shard: int) -> Path:
 
 
 def read_manifest(directory: Path) -> dict | None:
+    """The shard's manifest, or None if there is no index in the current format."""
     try:
-        return json.loads((directory / MANIFEST).read_text())
+        manifest = json.loads((directory / MANIFEST).read_text())
     except FileNotFoundError:
         return None
+    return manifest if manifest.get("format") == FORMAT else None
 
 
 class ShardWriter:
@@ -91,6 +95,7 @@ class ShardWriter:
     def _write_manifest(self) -> None:
         self._generation += 1
         manifest = {
+            "format": FORMAT,
             "epoch": self._epoch,
             "generation": self._generation,
             "next_offset": self.next_offset,

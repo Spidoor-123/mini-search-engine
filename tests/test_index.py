@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from minisearch import varbyte
-from minisearch.search import K1, B, IndexReader
+from minisearch.search import K1, TITLE_BOOST, VARIANT_WEIGHT, B, IndexReader
 from minisearch.segment import Segment, tokens_from_pages, write_segment
 from minisearch.shard import ShardFenced, ShardWriter, read_manifest, shard_dir, shard_for
 from minisearch.text import parse_query, snippet_html, tokenize
@@ -51,6 +51,7 @@ def reference_bm25(pages, terms, phrase=None):
     docs = {u: tokenize(t) + tokenize(x) for u, t, x in pages}
     avg = sum(map(len, docs.values())) / len(docs)
     tf = {u: Counter(d) for u, d in docs.items()}
+    in_title = {u: Counter(tokenize(t)) for u, t, _ in pages}
     out = {}
     for u, t, x in pages:
         if phrase and not any(
@@ -62,7 +63,7 @@ def reference_bm25(pages, terms, phrase=None):
         score = 0.0
         for term in dict.fromkeys(terms):
             df = sum(1 for c in tf.values() if term in c)
-            f = tf[u][term]
+            f = tf[u][term] + TITLE_BOOST * in_title[u][term]
             if f:
                 idf = math.log(1 + (len(docs) - df + 0.5) / (df + 0.5))
                 norm = K1 * (1 - B + B * len(docs[u]) / avg)
@@ -217,6 +218,57 @@ def test_decoded_cache_is_bounded_and_does_not_change_results(tmp_path):
     reader.snapshot.search(parse_query("w9"))  # the next insertion evicts
     assert [reader.snapshot.search(q) for q in queries] == first
     assert cache._bytes == sum(a.nbytes for v in cache._items.values() for a in v) <= 2000
+
+
+def test_word_variants_match_but_exact_form_ranks_first(tmp_path):
+    pages = [
+        ("http://variant/", "", "many crawlers exist here"),
+        ("http://exact/", "", "one crawler exists here"),
+        ("http://other/", "", "nothing of interest here"),
+    ]
+    _, reader = build(tmp_path, pages)
+    assert 0 < VARIANT_WEIGHT < 1
+    result = search_all(reader, "crawler")
+    assert [h.url for h in result.hits] == ["http://exact/", "http://variant/"]
+    assert "<mark>crawlers</mark>" in result.hits[1].snippet
+    assert search_all(reader, "existing").total == 2  # not indexed itself
+    assert [h.url for h in search_all(reader, '"crawler"').hits] == ["http://exact/"]
+
+
+def test_title_matches_rank_higher(tmp_path):
+    pages = [
+        ("http://body/", "something else", "kafka text"),
+        ("http://title/", "kafka something", "else text"),
+    ]
+    _, reader = build(tmp_path, pages)
+    assert [h.url for h in search_all(reader, "kafka").hits] == ["http://title/", "http://body/"]
+
+
+def test_did_you_mean(tmp_path):
+    pages = [(f"http://{i}/", "", "kafka compaction system") for i in range(3)]
+    pages.append(("http://x/", "", "kafkb"))
+    _, reader = build(tmp_path, pages)
+
+    def suggest(text):
+        query = parse_query(text)
+        unknown = reader.snapshot.search(query).unknown
+        return reader.snapshot.did_you_mean(query, unknown)
+
+    assert suggest("kafak") == "kafka"  # swapped letters; the more common word wins
+    assert suggest('"kafka compacton" sytem') == '"kafka compaction" system'
+    assert suggest("kafka systems") is None  # a variant is not a typo
+    assert suggest("zzzzzzzz") is None
+    assert suggest("kaf") is None
+
+
+def test_index_in_an_old_format_is_rebuilt(tmp_path):
+    writers, reader = build(tmp_path, [("http://a/", "", "alpha")], shards=1)
+    writers[0].next_offset = 9
+    path = shard_dir(tmp_path, 0) / "manifest.json"
+    path.write_text(path.read_text().replace('"format": 2', '"format": 1'))
+    assert IndexReader(tmp_path, 1).snapshot.num_docs == 0
+    again = ShardWriter(shard_dir(tmp_path, 0))
+    assert (again.next_offset, again.num_docs) == (0, 0)
 
 
 def test_empty_index(tmp_path):

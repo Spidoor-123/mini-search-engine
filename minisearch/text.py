@@ -4,6 +4,9 @@ import html
 import re
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
+
+import Stemmer
 
 # Letters and digits in any script; underscores and punctuation separate tokens.
 TOKEN = re.compile(r"[^\W_]+")
@@ -18,6 +21,16 @@ STOPWORDS = frozenset(
 
 def tokenize(text: str) -> list[str]:
     return TOKEN.findall(text.lower())
+
+
+def stem_all(words: list[str]) -> list[str]:
+    """Reduce English words to their stem: connect, connected and connection become connect."""
+    return Stemmer.Stemmer("english").stemWords(words)  # stemmers are not thread-safe
+
+
+@lru_cache(maxsize=10_000)
+def stem(word: str) -> str:
+    return stem_all([word])[0]
 
 
 @dataclass(frozen=True)

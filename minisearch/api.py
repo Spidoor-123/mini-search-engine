@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import gc
 import logging
 import time
 from collections.abc import Callable
@@ -24,6 +25,16 @@ log = logging.getLogger("api")
 
 MAX_RESULT_WINDOW = 1000
 INDEX_HTML = Path(__file__).parent / "static" / "index.html"
+
+
+def _settle_memory() -> None:
+    """Take long-lived objects out of garbage collection.
+
+    The autocomplete trie and the term dictionaries are hundreds of thousands of objects. Scanning
+    them pauses the whole process for about 70 ms, which is most of the p99 latency.
+    """
+    gc.collect(1)
+    gc.freeze()
 
 
 async def _every(seconds: float, job: Callable) -> None:
@@ -50,14 +61,21 @@ def create_app(settings: Settings | None = None, redis: Redis | None = None) -> 
         app.state.cache = ResultCache(client, breaker, settings.cache_ttl)
         app.state.queries = queries = QueryLog(client, breaker, settings.suggest_min_count)
         await queries.pull()
+        gc.collect()
+        _settle_memory()
 
         async def refresh():
-            await asyncio.to_thread(app.state.reader.refresh)
+            if await asyncio.to_thread(app.state.reader.refresh):
+                _settle_memory()
+
+        async def pull():
+            await queries.pull()
+            _settle_memory()
 
         jobs = [
             asyncio.create_task(_every(settings.refresh_seconds, refresh)),
             asyncio.create_task(_every(1.0, queries.push)),
-            asyncio.create_task(_every(10.0, queries.pull)),
+            asyncio.create_task(_every(10.0, pull)),
         ]
         yield
         for job in jobs:
@@ -90,9 +108,13 @@ def create_app(settings: Settings | None = None, redis: Redis | None = None) -> 
         status = "HIT" if body else "MISS"
         if body is None:
             results = snapshot.search(query, size, (page - 1) * size)
+            suggestion = None
+            if results.unknown:
+                suggestion = await asyncio.to_thread(snapshot.did_you_mean, query, results.unknown)
             body = orjson.dumps(
                 {
                     "query": query.canonical,
+                    "did_you_mean": suggestion,
                     "total": results.total,
                     "page": page,
                     "size": size,
@@ -135,7 +157,8 @@ def create_app(settings: Settings | None = None, redis: Redis | None = None) -> 
         postings = sum(s.num_postings for s in segments)
         tokens = sum(s.num_tokens for s in segments)
         compressed = sum(s.section_size("docs", "freqs", "pos") for s in segments)
-        raw = 4 * (2 * postings + tokens)  # doc id + tf per posting, one position per token
+        # As plain integers: doc id and frequency per posting, and every position.
+        raw = 4 * (2 * postings + sum(s.num_positions for s in segments))
         return {
             "documents": snapshot.num_docs,
             "shards": snapshot.num_shards,

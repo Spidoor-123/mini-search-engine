@@ -1,0 +1,45 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest -q
+
+  pipeline:
+    name: Crawl, index and search with Kafka and Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEMO_PAGES: "500"
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build
+      - run: docker compose up -d kafka redis indexer api demo-site
+      - name: Crawl the demo site
+        run: >
+          docker compose run --rm -T crawler http://site0.demo/page/0 --max-pages 500
+          --max-depth 50 --delay 0 --follow-external --allow-private
+      - name: All pages become searchable
+        run: |
+          for i in $(seq 1 60); do
+            curl -sf localhost:8000/stats | tee /dev/stderr | grep -q '"documents":500,' && break
+            sleep 1
+          done
+          curl -sf localhost:8000/stats | grep -q '"documents":500,'
+          curl -sf 'localhost:8000/search?q=%22log+compaction%22' | grep -q '<mark>compaction</mark>'
+      - if: failure()
+        run: docker compose logs --tail 100

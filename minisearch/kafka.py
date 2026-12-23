@@ -27,7 +27,12 @@ async def ensure_topic(bootstrap: str, topic: str, partitions: int, wait: float 
             await asyncio.sleep(1)
     try:
         if topic not in await admin.list_topics():
-            config = {"max.message.bytes": str(MAX_MESSAGE_BYTES)}
+            config = {
+                "max.message.bytes": str(MAX_MESSAGE_BYTES),
+                # Keep the latest version of every page forever, so the topic can always be used
+                # to rebuild the index from nothing.
+                "cleanup.policy": "compact",
+            }
             try:
                 response = await admin.create_topics(
                     [NewTopic(topic, partitions, 1, topic_configs=config)]

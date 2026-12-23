@@ -62,6 +62,13 @@ def test_suggestions_are_shared_and_hide_one_off_queries(tmp_path, writer):
         assert other.get("/suggest?q=kaf").json()["suggestions"] == expected
 
 
+def test_spelling_suggestion(tmp_path, writer):
+    with client(tmp_path, FakeServer()) as c:
+        body = c.get("/search?q=kafak").json()
+        assert body["total"] == 0 and body["did_you_mean"] == "kafka"
+        assert c.get("/search?q=kafka").json()["did_you_mean"] is None
+
+
 def test_works_without_redis(tmp_path, writer):
     server = FakeServer()
     server.connected = False

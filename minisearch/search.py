@@ -2,19 +2,24 @@
 
 import heapq
 import math
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from rapidfuzz import process
+from rapidfuzz.distance import OSA
 
-from .segment import Segment
+from .segment import TITLE, Segment
 from .shard import read_manifest, shard_dir
-from .text import Query, snippet_html
+from .text import TOKEN, Query, snippet_html, stem
 
 K1 = 1.2
 B = 0.75
+TITLE_BOOST = 2.0  # a word in the title counts as this many extra occurrences
+VARIANT_WEIGHT = 0.6  # "crawlers" counts this much when the query says "crawler"
+MAX_VARIANTS = 8
 # Decoded data kept in memory per API process, on top of the memory-mapped index files.
 DECODED_CACHE_BYTES = 64 * 1024 * 1024
 
@@ -25,6 +30,14 @@ class View:
 
     segment: Segment
     live: np.ndarray | None  # None when nothing is deleted
+
+
+@dataclass(frozen=True)
+class Match:
+    """A query word: the indexed words it stands for with their weights, and its rarity."""
+
+    words: tuple[tuple[str, float], ...]
+    idf: float
 
 
 @dataclass(frozen=True)
@@ -39,6 +52,7 @@ class Hit:
 class Results:
     total: int
     hits: list[Hit]
+    unknown: tuple[str, ...] = ()  # query words that are not in the index
 
 
 def _phrase_docs(segment: Segment, phrase: tuple[str, ...]) -> np.ndarray:
@@ -101,22 +115,50 @@ class Snapshot:
         self.avg_len = tokens / self.max_docs if self.max_docs else 1.0
         # Valid as long as the snapshot, because nothing in it can change.
         self._decoded = ArrayCache(DECODED_CACHE_BYTES)
+        self._matches: dict[tuple[str, bool], Match | None] = {}
+        self._vocabulary: Counter[str] | None = None  # built when first needed
 
-    def _idf(self, term: str) -> float:
-        # Document frequency is summed over all shards, so scores are comparable between them.
-        df = sum(v.segment.df(term) for v in self.views)
-        return math.log(1 + (self.max_docs - df + 0.5) / (df + 0.5)) if df else 0.0
+    def _df(self, word: str) -> int:
+        # Summed over all shards, so that scores are comparable between them.
+        return sum(v.segment.df(word) for v in self.views)
 
-    def _term_scores(self, segment: Segment, term: str, idf: float) -> tuple[np.ndarray, ...]:
-        """Documents containing the term, and what the term adds to their BM25 score."""
-        found = segment.postings(term)
-        if found is None:
-            return ()
-        docs, tfs = found
+    def _match(self, word: str, exact: bool) -> Match | None:
+        """Find the indexed words that a query word stands for."""
+        key = (word, exact)
+        if key not in self._matches:
+            if len(self._matches) >= 10_000:
+                self._matches.clear()
+            self._matches[key] = self._find_match(word, exact)
+        return self._matches[key]
+
+    def _find_match(self, word: str, exact: bool) -> Match | None:
+        words = {word}
+        if not exact:
+            for view in self.views:
+                words.update(view.segment.variants(stem(word)))
+        dfs = {w: df for w in words if (df := self._df(w))}
+        if not dfs:
+            return None
+        best = sorted(dfs, key=lambda w: (w != word, -dfs[w], w))[:MAX_VARIANTS]
+        # The variants act as one word. Like Lucene, use the largest document frequency for it.
+        df = max(dfs[w] for w in best)
+        idf = math.log(1 + (self.max_docs - df + 0.5) / (df + 0.5))
+        weights = tuple((w, 1.0 if w == word else VARIANT_WEIGHT) for w in best)
+        return Match(weights, idf)
+
+    def _word_scores(self, segment: Segment, match: Match) -> tuple[np.ndarray, ...]:
+        """Documents containing the word, and what the word adds to their BM25 score."""
+        frequency = np.zeros(segment.num_docs)
+        for word, weight in match.words:
+            for term, boost in ((word, 1.0), (TITLE + word, TITLE_BOOST)):
+                if found := segment.postings(term):
+                    frequency[found[0]] += weight * boost * found[1]
+        docs = np.flatnonzero(frequency)
+        tf = frequency[docs]
         norm = K1 * (1 - B + B * segment.doc_lens[docs] / self.avg_len)
-        return docs, idf * tfs * (K1 + 1) / (tfs + norm)
+        return docs, match.idf * tf * (K1 + 1) / (tf + norm)
 
-    def _search_view(self, i: int, query: Query, idf: dict[str, float], k: int):
+    def _search_view(self, i: int, query: Query, matches: list[Match], k: int):
         """Return (match count, doc ids, scores) for the best k documents of one segment."""
         view = self.views[i]
         segment = view.segment
@@ -128,40 +170,68 @@ class Snapshot:
                 return 0, required, required
 
         scores = np.zeros(segment.num_docs)
-        for term, weight in idf.items():
-            found = self._decoded.get(
-                (i, term), lambda t=term, w=weight: self._term_scores(segment, t, w)
+        for match in matches:
+            docs, points = self._decoded.get(
+                (i, match), lambda m=match: self._word_scores(segment, m)
             )
-            if found:
-                scores[found[0]] += found[1]
+            scores[docs] += points
 
-        matches = np.flatnonzero(scores) if required is None else required
+        docs = np.flatnonzero(scores) if required is None else required
         if view.live is not None:
-            matches = matches[view.live[matches]]
-        total = matches.size
-        found_scores = scores[matches]
+            docs = docs[view.live[docs]]
+        total = docs.size
+        points = scores[docs]
         if total > k:
-            best = np.argpartition(-found_scores, k - 1)[:k]
-            matches, found_scores = matches[best], found_scores[best]
-        return total, matches, found_scores
+            best = np.argpartition(-points, k - 1)[:k]
+            docs, points = docs[best], points[best]
+        return total, docs, points
 
     def search(self, query: Query, k: int = 10, offset: int = 0) -> Results:
-        idf = {t: w for t in query.scoring_terms if (w := self._idf(t))}
-        if not idf:
-            return Results(0, [])
+        # Bare words also find their variants; quoted words are taken literally.
+        found = [self._match(t, exact=t not in query.terms) for t in query.scoring_terms]
+        matches = [m for m in found if m]
+        unknown = tuple(t for t, m in zip(query.scoring_terms, found, strict=True) if m is None)
+        if not matches:
+            return Results(0, [], unknown)
+        highlight = tuple(word for m in matches for word, _ in m.words)
         total = 0
         candidates: list[tuple[float, int, int]] = []
         for i in range(len(self.views)):
-            count, docs, scores = self._search_view(i, query, idf, offset + k)
+            count, docs, scores = self._search_view(i, query, matches, offset + k)
             total += count
             candidates += [(-s, i, d) for s, d in zip(scores.tolist(), docs.tolist(), strict=True)]
         top = heapq.nsmallest(offset + k, candidates)[offset:]
         hits = []
         for negative, i, doc in top:
             url, title, text = self.views[i].segment.stored(doc)
-            snippet = snippet_html(text, query.scoring_terms)
+            snippet = snippet_html(text, highlight)
             hits.append(Hit(round(-negative, 4), url, title or url, snippet))
-        return Results(total, hits)
+        return Results(total, hits, unknown)
+
+    def did_you_mean(self, query: Query, unknown: tuple[str, ...]) -> str | None:
+        """The query with its unknown words replaced by similar known ones, if there are any.
+
+        Looks at the whole vocabulary, which takes milliseconds: call it from a thread.
+        """
+        fixes = {t: fix for t in unknown if (fix := self._closest_word(t))}
+        if not fixes:
+            return None
+        return TOKEN.sub(lambda m: fixes.get(m[0], m[0]), query.canonical)
+
+    def _closest_word(self, word: str) -> str | None:
+        if len(word) < 4:
+            return None  # almost any short word is one typo away from another
+        if self._vocabulary is None:
+            counts: Counter[str] = Counter()
+            for view in self.views:
+                counts.update(dict(view.segment.vocabulary()))
+            self._vocabulary = counts
+        limit = 1 if len(word) < 7 else 2
+        found = process.extract(
+            word, self._vocabulary.keys(), scorer=OSA.distance, score_cutoff=limit, limit=None
+        )
+        best = min(found, key=lambda f: (f[1], -self._vocabulary[f[0]], f[0]), default=None)
+        return best[0] if best else None
 
 
 class IndexReader:

@@ -16,7 +16,8 @@
   #suggestions li[aria-selected=true], #suggestions li:hover { background: #8882; }
   #status { color: var(--muted); font-size: .875rem; margin: 16px 0; min-height: 1.3em; }
   article { margin: 0 0 24px; overflow-wrap: anywhere; }
-  article a { color: var(--link); font-size: 1.1rem; }
+  a { color: var(--link); }
+  article a { font-size: 1.1rem; }
   .url { color: var(--muted); font-size: .8rem; }
   p { margin: 4px 0; }
   mark { background: var(--mark); color: inherit; }
@@ -33,6 +34,7 @@
   <ul id="suggestions" role="listbox" hidden></ul>
 </form>
 <div id="status" role="status"></div>
+<p id="correction" hidden>Did you mean <a id="fix"></a>?</p>
 <main id="results"></main>
 <nav id="pager" hidden><button id="prev">Previous</button><button id="next">Next</button></nav>
 <script>
@@ -76,7 +78,7 @@ async function load() {
   const q = params.get("q") || "";
   page = Math.max(1, parseInt(params.get("page")) || 1);
   $("q").value = q;
-  $("results").replaceChildren(); $("pager").hidden = true; $("status").textContent = "";
+  $("results").replaceChildren(); $("pager").hidden = $("correction").hidden = true; $("status").textContent = "";
   if (!q.trim()) return;
   const started = performance.now();
   try {
@@ -87,6 +89,11 @@ async function load() {
     $("status").textContent = data.total
       ? `${data.total.toLocaleString()} results in ${Math.round(performance.now() - started)} ms${cached}`
       : "No pages match this search.";
+    if (data.did_you_mean) {
+      $("fix").textContent = data.did_you_mean;
+      $("fix").href = "?" + new URLSearchParams({ q: data.did_you_mean });
+      $("correction").hidden = false;
+    }
     $("results").append(...data.hits.map(hit => {
       const article = document.createElement("article");
       const link = document.createElement("a");

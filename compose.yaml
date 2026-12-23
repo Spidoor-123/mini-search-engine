@@ -65,7 +65,7 @@ services:
   crawler:
     <<: *app
     entrypoint: python -m minisearch.crawler
-    depends_on: [kafka]
+    depends_on: [kafka, redis]
     profiles: [tools]
 
   # A generated website for demos and load tests.

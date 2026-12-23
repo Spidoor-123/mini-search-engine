@@ -3,6 +3,7 @@ from collections import defaultdict
 
 import pytest
 from aiohttp import web
+from fakeredis import FakeAsyncRedis
 
 from minisearch.crawler import (
     CrawlConfig,
@@ -11,6 +12,7 @@ from minisearch.crawler import (
     parse_page,
     retry_after,
 )
+from minisearch.frontier import Frontier
 from minisearch.urls import canonicalize, is_public_address
 
 
@@ -82,7 +84,7 @@ class Site:
         self.failures = defaultdict(int)
 
     async def handle(self, request):
-        self.requests.append((time.monotonic(), request.host, request.path_qs))
+        self.requests.append((time.perf_counter(), request.host, request.path_qs))
         if request.path == "/robots.txt":
             return web.Response(text=self.robots, status=self.robots_status)
         if self.failures[request.path] > 0:
@@ -119,7 +121,9 @@ class Site:
 
         options = {"delay": 0.0, "allow_private": True, "concurrency": 8} | options
         seeds = [f"http://{h}:{self.port}/" for h in hosts]
-        crawler = Crawler(CrawlConfig(seeds, **options), publish)
+        config = CrawlConfig(seeds, **options)
+        frontier = Frontier(FakeAsyncRedis(), "test", config.max_pages)
+        crawler = Crawler(config, publish, frontier)
         stats = await crawler.run()
         return published, stats
 
@@ -157,9 +161,9 @@ async def test_rate_limit_is_per_domain():
     links = "".join(f'<a href="/{i}">{i}</a>' for i in range(4))
     pages = {"/": "home" + links} | {f"/{i}": f"page {i}" for i in range(4)}
     async with Site(pages) as site:
-        started = time.monotonic()
+        started = time.perf_counter()
         published, _ = await site.crawl(hosts=("127.0.0.1", "localhost"), delay=0.15)
-        took = time.monotonic() - started
+        took = time.perf_counter() - started
     assert len(published) == 5  # the second host has the same content
     by_host = defaultdict(list)
     for at, host, _ in site.requests:
@@ -194,4 +198,5 @@ async def test_unreachable_site_ends_the_crawl():
         raise AssertionError
 
     config = CrawlConfig(["http://127.0.0.1:1/"], delay=0, allow_private=True, timeout=1)
-    assert (await Crawler(config, publish).run())["robots_disallowed"] == 1
+    frontier = Frontier(FakeAsyncRedis(), "test")
+    assert (await Crawler(config, publish, frontier).run())["robots_disallowed"] == 1
