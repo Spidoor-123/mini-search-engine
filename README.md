@@ -15,13 +15,15 @@ flowchart LR
 
 ## Features
 
-- **Crawler:** concurrent, one rate limit per domain, respects `robots.txt` and `Crawl-delay`,
+- **Crawler:** any number of processes share one crawl through Redis, and a crashed crawl resumes
+  where it stopped. Keeps one rate limit per domain, respects `robots.txt` and `Crawl-delay`,
   removes duplicate URLs and duplicate content, and refuses private network addresses.
 - **Indexing:** Kafka consumer workers, one shard per partition. Pages take effect exactly once,
   even when a worker crashes.
 - **Index:** immutable segments with gap and variable-byte compressed posting lists, merged in the
   background.
-- **Search:** BM25 with statistics across all shards, and exact phrase queries.
+- **Search:** BM25 with statistics across all shards, title boost, word variants, exact phrase
+  queries, and "did you mean" for typos.
 - **Autocomplete:** a trie ranked by how often each query was searched.
 - **Cache:** Redis stores the results of popular queries. Search keeps working without it.
 
@@ -45,6 +47,13 @@ Then open <http://localhost:8000>. Interactive API documentation is at <http://l
 curl "http://localhost:8000/search?q=mystery"
 curl "http://localhost:8000/suggest?q=my"
 curl "http://localhost:8000/stats"
+```
+
+To speed up a crawl of many domains, run more crawlers with the same `--crawl-id`. The same command
+also resumes a crawl that was interrupted:
+
+```sh
+docker compose run -d crawler https://books.toscrape.com --crawl-id books
 ```
 
 More indexer workers can be added while it runs, up to one per shard:
@@ -75,7 +84,9 @@ with an empty Redis; 75% to 85% of searches were then served from it.
 
 - **Crawling:** 504 pages/s published to Kafka, with rate limiting turned off for the generated site.
 - **Compression:** posting lists take 22 MB instead of 66 MB as plain 32-bit integers (3.0×).
-- **Crash recovery:** one of two indexer workers was killed with `kill -9` while the index was being
+- **Crawler crash:** two crawlers shared a crawl of 20,000 pages, and one was killed with `kill -9`
+  after 15 seconds. The other finished it, and the index held exactly 20,000 pages.
+- **Indexer crash:** one of two indexer workers was killed with `kill -9` while the index was being
   rebuilt from Kafka. The other took over its shards, and the finished index returned the same
   totals and scores for 14 test queries as before.
 
@@ -108,7 +119,7 @@ uv run ruff check .
 | Path | Contents |
 |---|---|
 | `minisearch/` | All services |
-| `tests/` | Unit tests |
+| `tests/` | Unit tests. GitHub Actions also runs the full pipeline |
 | `loadtest/search.js` | k6 load test |
 | `docs/DESIGN.md` | How it works |
 

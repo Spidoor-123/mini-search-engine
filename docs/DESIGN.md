@@ -17,7 +17,8 @@ Redis in front of it for popular queries.
 
 ```mermaid
 flowchart LR
-    web((Websites)) --> crawler[Crawler<br/>asyncio]
+    web((Websites)) --> crawler[Crawlers<br/>asyncio, 1 or more]
+    crawler <-- URL queue --> redis
     crawler -- pages --> kafka[[Kafka topic 'pages'<br/>1 partition = 1 shard]]
     kafka -- partitions 0, 1 --> ix1[Indexer worker 1]
     kafka -- partitions 2, 3 --> ix2[Indexer worker 2]
@@ -34,7 +35,7 @@ flowchart LR
 | Kafka | Hold pages until they are indexed; divide the shards among workers | `kafka.py` |
 | Indexer | Turn pages into compressed, searchable segments | `indexer.py`, `shard.py`, `segment.py`, `varbyte.py` |
 | API | Rank results, suggest queries, serve the search page | `api.py`, `search.py`, `text.py`, `trie.py` |
-| Redis | Cache popular results, count queries | `popularity.py` |
+| Redis | Hold the crawl queue, cache popular results, count queries | `frontier.py`, `popularity.py` |
 
 The two halves never call each other. The crawler and indexers can stop, and search keeps working.
 Search can be busy, and indexing carries on.
@@ -60,13 +61,15 @@ sequenceDiagram
     I->>K: commit the offset, for monitoring
 ```
 
-1. **Pick a URL.** Each domain has its own queue. A heap holds the time at which each domain may be
-   contacted next, so a slow domain never blocks the others.
+1. **Pick a URL.** Each domain has its own queue in Redis. A sorted set holds the time at which each
+   domain may be contacted next, so a slow domain never blocks the others. Any number of crawlers
+   can take work from it, and rate limits hold across all of them.
 2. **Be polite.** One request at a time per domain, at least 1 second apart by default. `robots.txt`
    rules, `Crawl-delay`, `nofollow`, `noindex` and `Retry-After` are respected.
 3. **Avoid duplicates.** URLs are normalized (`HTTP://A.com:80/x?utm_source=y#z` becomes
    `http://a.com/x`) and each is fetched once. Pages with identical text are published once.
-4. **Publish.** The URL decides the partition, so a page always goes to the same shard.
+4. **Publish.** The URL decides the partition, so a page always goes to the same shard. A URL counts
+   as done only once Kafka has confirmed the page.
 5. **Index.** The worker splits the text into lowercase words and records, for every word, which
    documents contain it, how often, and at which positions. That is the *inverted index*.
 6. **Make it searchable.** The buffer becomes an immutable *segment* file. API processes notice the
@@ -105,6 +108,15 @@ In words: rare terms count more, repeating a term helps less each time, and long
 unfair advantage. Term statistics are added up over all shards, so scores from different shards can
 be compared directly.
 
+Two things change how often a term counts as occurring (`tf`):
+
+- A word in the **title** counts as two extra occurrences.
+- **Word variants** share a stem: a search for `crawler` also finds `crawlers`, at 60% weight, so
+  exact matches come first. Words in quotes are taken literally.
+
+**Typos.** If a word is not in the index, the response suggests the closest known word, preferring
+common ones: `kafak` gives `"did_you_mean": "kafka"`.
+
 **Phrases.** `"log compaction"` requires the words side by side. For each word, the engine computes
 where the phrase would have to start, then intersects those start positions.
 
@@ -128,6 +140,7 @@ Interactive documentation is at `/docs` while the service runs.
 ```json
 {
   "query": "kafka \"log compaction\"",
+  "did_you_mean": null,
   "total": 42,
   "page": 1,
   "size": 10,
@@ -174,8 +187,22 @@ erDiagram
     SEGMENT ||--|{ TERM : "has dictionary of"
     TERM ||--|{ POSTING : "occurs in"
     DOCUMENT ||--o{ POSTING : "is referenced by"
+    CRAWL ||--|{ DOMAIN_QUEUE : "has (Redis)"
+    DOMAIN_QUEUE ||--o{ PAGE_MESSAGE : "becomes"
     QUERY_COUNT ||--o{ CACHED_RESULT : "makes popular (Redis)"
 
+    CRAWL {
+        string crawl_id PK
+        set seen "hashes of all known URLs"
+        hash content "text hash to URL"
+        string done "set when finished"
+    }
+    DOMAIN_QUEUE {
+        string domain PK
+        list tasks "URL, depth, attempt"
+        int ready_at "next allowed contact, or end of lease"
+        string in_flight "task being worked on"
+    }
     PAGE_MESSAGE {
         string url PK "decides the partition"
         string title
@@ -186,6 +213,7 @@ erDiagram
         int number PK "same as the Kafka partition"
     }
     MANIFEST {
+        int format "a new format triggers a rebuild"
         int epoch "changes with every new owner"
         int generation "changes with every update"
         int next_offset "next Kafka message to read"
@@ -233,6 +261,10 @@ erDiagram
 |---|---|---|
 | Kafka between crawling and indexing | Either side can be slow, restarted or scaled alone; pages can be replayed | One more service to run |
 | One partition per shard | Kafka's consumer group already assigns partitions and moves them when a worker dies, so no other coordination is needed | Changing the shard count means indexing again |
+| Crawl queue in Redis, changed only by Lua scripts | Several crawlers can share one crawl, and each step happens completely or not at all | A network round trip per step |
+| Leases on domains being crawled | If a crawler dies, its page is handed to another one | That page waits until the lease ends, about a minute |
+| Kafka keeps the latest version of every page forever (log compaction) | The whole index can be rebuilt without crawling again | Disk space |
+| Look up word variants when searching, not when indexing | Quoted phrases stay exact | A few more posting lists per word |
 | Shard by document, not by term | A page is written to one place, and multi-word queries need no traffic between shards | Every query looks at every shard |
 | Immutable segments, merged in the background | Readers need no locks, and a new file never disturbs a running search | Merging rewrites data; 8 similar-sized segments become one |
 | Kafka offset saved inside the manifest | Index and offset change in one atomic rename, so each page takes effect exactly once | The offset in Kafka is only informational |
@@ -245,21 +277,23 @@ erDiagram
 
 | Failure | Result |
 |---|---|
+| A crawler dies | Its domains are released when their leases end, and the remaining crawlers continue. If none is left, start one with the same `--crawl-id` |
 | An indexer dies | Kafka gives its shards to another worker, which resumes from the offset in each manifest. Unflushed pages are read again |
 | A stalled indexer wakes up after losing its shard | It sees a newer epoch in the manifest and drops the shard instead of overwriting it |
 | Crash in the middle of writing a segment | The file is not in the manifest, so it is ignored and later removed |
-| Redis is down | Searches continue without cache; after an error Redis is skipped for 5 seconds |
+| The index format changes in a new version | Each shard is rebuilt from Kafka automatically |
+| Redis is down | Crawling stops and can be resumed. Searches continue without cache; after an error Redis is skipped for 5 seconds |
 | Kafka is down | Search is not affected; indexing resumes when Kafka returns |
 | A message cannot be parsed | It is logged and skipped |
 | `robots.txt` answers with a server error | The site is skipped, as RFC 9309 asks |
 
 ## 8. Limits, and how to go beyond them
 
-- **The crawler is a single process** and keeps its queue in memory, so a crashed crawl starts over.
-  To scale out, assign domains to crawlers by hash and pass links between them through Kafka.
+- **The crawl queue lives in one Redis**, which is limited to 256 MB here. Very large crawls would
+  need more memory, or several Redis servers with the domains divided among them.
 - **API and indexers share a disk.** On several machines, each shard would get its own search
   servers, with the API sending every query to all of them and merging the answers.
 - **Kafka and Redis run as single nodes** here. Production would use replicas.
-- **Words are matched exactly**, ignoring case: `crawler` does not find `crawlers`. Languages
-  written without spaces, such as Chinese, would need their own tokenizer.
+- **Word variants are English only**, and follow simple rules: `crawler` finds `crawlers` but not
+  `crawled`. Languages written without spaces, such as Chinese, would need their own tokenizer.
 - **Ranking looks at text only**, not at links between pages (PageRank) or clicks.
