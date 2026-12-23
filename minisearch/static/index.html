@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Search Engine</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --muted: #777; --link: #1a55c4; --mark: #ffe58a; }
+  @media (prefers-color-scheme: dark) { :root { --muted: #9a9a9a; --link: #8ab4f8; --mark: #6b5a12; } }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 720px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 1.3rem; margin: 0 0 16px; }
+  form { position: relative; }
+  input { width: 100%; box-sizing: border-box; font: inherit; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; }
+  #suggestions { position: absolute; inset: 100% 0 auto; margin: 4px 0 0; padding: 4px 0; list-style: none; background: Canvas; border: 1px solid var(--line); border-radius: 8px; z-index: 1; }
+  #suggestions li { padding: 6px 14px; cursor: pointer; }
+  #suggestions li[aria-selected=true], #suggestions li:hover { background: #8882; }
+  #status { color: var(--muted); font-size: .875rem; margin: 16px 0; min-height: 1.3em; }
+  article { margin: 0 0 24px; overflow-wrap: anywhere; }
+  article a { color: var(--link); font-size: 1.1rem; }
+  .url { color: var(--muted); font-size: .8rem; }
+  p { margin: 4px 0; }
+  mark { background: var(--mark); color: inherit; }
+  nav button { font: inherit; padding: 6px 14px; margin-right: 8px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Mini Search Engine</h1>
+<form id="form" role="search">
+  <input id="q" type="search" aria-label="Search" autocomplete="off" autofocus maxlength="256"
+         role="combobox" aria-controls="suggestions" aria-expanded="false"
+         placeholder='Try: kafka "log compaction"'>
+  <ul id="suggestions" role="listbox" hidden></ul>
+</form>
+<div id="status" role="status"></div>
+<main id="results"></main>
+<nav id="pager" hidden><button id="prev">Previous</button><button id="next">Next</button></nav>
+<script>
+const $ = id => document.getElementById(id);
+const SIZE = 10;
+let page = 1, selected = -1, timer, latest = 0;
+
+function hideSuggestions() {
+  clearTimeout(timer); latest++; selected = -1;
+  $("suggestions").hidden = true;
+  $("q").setAttribute("aria-expanded", "false");
+}
+
+async function suggest() {
+  const id = ++latest;
+  const response = await fetch("/suggest?" + new URLSearchParams({ q: $("q").value }));
+  if (!response.ok || id !== latest) return;
+  const { suggestions } = await response.json();
+  if (id !== latest) return;
+  selected = -1;
+  $("suggestions").replaceChildren(...suggestions.map(s => {
+    const li = document.createElement("li");
+    li.role = "option"; li.textContent = s.query;
+    li.onmousedown = e => { e.preventDefault(); choose(s.query); };
+    return li;
+  }));
+  $("suggestions").hidden = !suggestions.length;
+  $("q").setAttribute("aria-expanded", String(suggestions.length > 0));
+}
+
+function choose(query) { $("q").value = query; go(1); }
+
+function go(n) {
+  hideSuggestions();
+  history.pushState(null, "", "?" + new URLSearchParams({ q: $("q").value, page: n }));
+  load();
+}
+
+async function load() {
+  const params = new URLSearchParams(location.search);
+  const q = params.get("q") || "";
+  page = Math.max(1, parseInt(params.get("page")) || 1);
+  $("q").value = q;
+  $("results").replaceChildren(); $("pager").hidden = true; $("status").textContent = "";
+  if (!q.trim()) return;
+  const started = performance.now();
+  try {
+    const response = await fetch("/search?" + new URLSearchParams({ q, page, size: SIZE }));
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "invalid query");
+    const cached = response.headers.get("X-Cache") === "HIT" ? ", from cache" : "";
+    $("status").textContent = data.total
+      ? `${data.total.toLocaleString()} results in ${Math.round(performance.now() - started)} ms${cached}`
+      : "No pages match this search.";
+    $("results").append(...data.hits.map(hit => {
+      const article = document.createElement("article");
+      const link = document.createElement("a");
+      link.href = hit.url; link.textContent = hit.title;
+      const url = document.createElement("div");
+      url.className = "url"; url.textContent = `${hit.url} · score ${hit.score.toFixed(2)}`;
+      const text = document.createElement("p");
+      text.innerHTML = hit.snippet; // escaped by the server; contains only <mark> tags
+      article.append(link, url, text);
+      return article;
+    }));
+    $("prev").disabled = page === 1;
+    $("next").disabled = page * SIZE >= Math.min(data.total, 1000);
+    $("pager").hidden = data.total <= SIZE;
+  } catch (error) {
+    $("status").textContent = "Search failed: " + error.message;
+  }
+}
+
+$("form").onsubmit = e => { e.preventDefault(); go(1); };
+$("q").oninput = () => { clearTimeout(timer); timer = setTimeout(suggest, 80); };
+$("q").onblur = hideSuggestions;
+$("q").onkeydown = e => {
+  const items = [...$("suggestions").children];
+  if (e.key === "Escape") return hideSuggestions();
+  if ($("suggestions").hidden || !["ArrowDown", "ArrowUp"].includes(e.key)) return;
+  e.preventDefault();
+  const step = e.key === "ArrowDown" ? 1 : -1;
+  selected = (selected + step + items.length) % items.length;
+  items.forEach((li, i) => li.setAttribute("aria-selected", String(i === selected)));
+  $("q").value = items[selected].textContent;
+};
+$("prev").onclick = () => go(page - 1);
+$("next").onclick = () => go(page + 1);
+onpopstate = load;
+load();
+</script>
+</body>
+</html>
