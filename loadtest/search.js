@@ -14,6 +14,7 @@ const hitTime = new Trend("search_cache_hit", true);
 const missTime = new Trend("search_cache_miss", true);
 const suggestTime = new Trend("suggest", true);
 const hitRate = new Rate("cache_hit_rate");
+const foundRate = new Rate("found_results");
 
 export const options = {
   scenarios: {
@@ -28,7 +29,12 @@ export const options = {
         }
       : { executor: "constant-vus", vus: VUS, duration: DURATION },
   },
-  thresholds: { http_req_failed: ["rate<0.001"], checks: ["rate>0.999"] },
+  thresholds: {
+    http_req_failed: ["rate<0.001"],
+    checks: ["rate>0.999"],
+    // Guards against measuring an empty index, which would look very fast.
+    found_results: ["rate>0.9"],
+  },
   summaryTrendStats: ["avg", "med", "p(95)", "p(99)", "max"],
 };
 
@@ -82,5 +88,6 @@ export default function () {
   const hit = r.headers["X-Cache"] === "HIT";
   hitRate.add(hit);
   (hit ? hitTime : missTime).add(r.timings.duration);
+  foundRate.add(r.json("total") > 0);
   check(r, { "search ok": (r) => r.status === 200 && r.json("total") !== undefined });
 }
