@@ -73,16 +73,22 @@ The k6 traffic is 80% searches and 20% suggestions, with Zipf-like query popular
 
 | Load | Cache | Throughput | p50 | p95 | p99 |
 |---|---|---|---|---|---|
-| 32 clients, as fast as possible | off | 1,262 req/s | 23.4 ms | 51.0 ms | 79.1 ms |
-| 32 clients, as fast as possible | on | **2,668 req/s** | 6.5 ms | 36.2 ms | 59.0 ms |
-| 500 req/s, fixed | off | 500 req/s | 3.7–3.8 ms | 12–22 ms | 61–70 ms |
-| 500 req/s, fixed | on | 500 req/s | 1.6–1.7 ms | 6.0–6.4 ms | **11–15 ms** |
-| 1,000 req/s, fixed | on | 999 req/s | 1.9 ms | 15.2 ms | 53.4 ms |
+| 32 clients, as fast as possible | off | 1,439 req/s | 20.0 ms | 43.4 ms | 55.2 ms |
+| 32 clients, as fast as possible | on | **3,122–3,250 req/s** | 8.2–8.4 ms | 23.1–23.4 ms | 33–34 ms |
+| 500 req/s, fixed | off | 500 req/s | 2.9–3.0 ms | 5.2–5.8 ms | 8.6–10.3 ms |
+| 500 req/s, fixed | on | 500 req/s | 1.5 ms | 5.3–5.4 ms | **7.6–8.2 ms** |
+| 1,000 req/s, fixed | on | 999–1,000 req/s | 1.4–1.5 ms | 5.7–10.3 ms | 10–45 ms |
 
-No request failed. Ranges cover two runs. Each run lasted 15 to 20 seconds, and cached runs started
-with an empty Redis; 75% to 85% of searches were then served from it.
+No request failed. Ranges cover two runs. Each run lasted 15 seconds on mains power, and cached runs
+started with an empty Redis; 73% to 87% of searches were then served from it.
 
-- **Crawling:** 504 pages/s published to Kafka, with rate limiting turned off for the generated site.
+- **Garbage collection pauses:** the first version of the API was tested side by side with this one,
+  without the cache. Maximum throughput was about the same, but at 500 req/s p99 fell from 59–92 ms
+  to 11 ms. The likely reason is that the index is now kept out of Python's garbage collector, whose
+  full collections paused each API process for about 74 ms.
+- **Crawling:** 293 pages/s with one crawler and 500 pages/s with two sharing the crawl, with rate
+  limiting turned off for the generated site. An earlier version with its queue in memory reached
+  504 pages/s with one crawler, but could not share or resume a crawl.
 - **Compression:** posting lists take 22 MB instead of 66 MB as plain 32-bit integers (3.0×).
 - **Crawler crash:** two crawlers shared a crawl of 20,000 pages, and one was killed with `kill -9`
   after 15 seconds. The other finished it, and the index held exactly 20,000 pages.
